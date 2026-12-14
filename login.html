@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101113" />
+    <title>Sign in — SnippetVault</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
+    <script defer src="supabase-config.js"></script>
+    <script defer src="account.js"></script>
+  </head>
+  <body class="account-page">
+    <header class="account-top"><a class="brand" href="index.html" aria-label="SnippetVault home"><span class="brand-mark"><span></span><span></span><span></span></span><span>snippet<span class="brand-light">vault</span></span></a><a class="secondary-button" href="index.html">← Back to library</a></header>
+    <main class="account-card" aria-labelledby="account-title">
+      <p class="eyebrow">YOUR DEVELOPER TOOLKIT</p>
+      <h1 id="account-title">Welcome back<span class="heading-period">.</span></h1>
+      <p class="account-description">Sign in to manage your Vault Pro sync and backups.</p>
+      <p class="setup-notice hidden" id="auth-setup-notice" role="status">Account service setup is required before sign-in is available.</p>
+      <div class="auth-tabs" role="tablist" aria-label="Account access"><button type="button" class="auth-tab active" data-auth-mode="login" role="tab" aria-selected="true">Sign in</button><button type="button" class="auth-tab" data-auth-mode="signup" role="tab" aria-selected="false">Create account</button></div>
+      <form id="auth-form" class="auth-form">
+        <label class="form-label">EMAIL ADDRESS<input id="auth-email" type="email" required autocomplete="email" placeholder="you@example.com" /></label>
+        <label class="form-label">PASSWORD<input id="auth-password" type="password" required minlength="12" autocomplete="current-password" placeholder="At least 12 characters" /></label>
+        <button class="auth-forgot" id="forgot-password" type="button">Forgot password?</button>
+        <button class="primary-button auth-submit" id="auth-submit" type="submit">Sign in securely</button>
+      </form>
+      <p class="auth-message" id="auth-message" role="status" aria-live="polite"></p>
+      <p class="account-privacy">Your password is handled by Supabase Auth. SnippetVault never stores it.</p>
+    </main>
+  </body>
+</html>

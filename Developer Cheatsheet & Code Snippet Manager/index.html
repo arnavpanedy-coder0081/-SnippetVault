@@ -6,11 +6,10 @@
     <meta name="theme-color" content="#101113" />
     <meta name="description" content="A private, searchable library for the code you reach for every day." />
     <title>Snippet Vault — Developer Library</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="styles.css" />
-    <script src="app.js" defer></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
+    <script defer src="supabase-config.js"></script>
+    <script defer src="app.js"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -19,27 +18,32 @@
           <span class="brand-mark"><span></span><span></span><span></span></span>
           <span>snippet<span class="brand-light">vault</span></span>
         </a>
-        <button class="search-trigger" id="open-search" type="button">
+        <button class="search-trigger" id="open-search" type="button" aria-label="Open command palette">
           <span class="search-icon">⌕</span><span>Quick search...</span><kbd>Ctrl K</kbd>
         </button>
         <div class="side-section">
           <p class="section-label">LIBRARY</p>
           <button class="nav-item active" data-filter="all"><span class="nav-icon">▦</span>All snippets<span class="nav-count" id="all-count"></span></button>
           <button class="nav-item" data-filter="favorites"><span class="nav-icon">☆</span>Favorites</button>
+          <button class="nav-item" data-filter="recent"><span class="nav-icon">◷</span>Recently used</button>
+        </div>
+        <div class="side-section">
+          <p class="section-label">COLLECTIONS</p>
+          <div id="collection-filters"></div>
         </div>
         <div class="side-section language-section">
           <p class="section-label">LANGUAGES</p>
           <div id="language-filters"></div>
         </div>
         <div class="sidebar-bottom">
-          <div class="storage-note"><span class="storage-dot"></span><span>Stored locally on this device</span></div>
-          <div class="profile-row"><div class="avatar">DV</div><div><strong>Developer</strong><span>Your private library</span></div><span class="profile-menu">···</span></div>
+          <div class="storage-note"><span class="storage-dot"></span><span id="storage-status">Stored locally on this device</span></div>
+          <button class="utility-button theme-toggle" id="theme-toggle" type="button" aria-label="Switch color theme">☼ <span>Light theme</span></button>
         </div>
       </aside>
       <main class="main-content">
         <header class="topbar">
           <div class="breadcrumbs"><span>Library</span><span class="crumb-divider">/</span><strong id="current-filter">All snippets</strong></div>
-          <div class="top-actions"><button class="utility-button" id="export-snippets" type="button" title="Download a backup">Export</button><button class="utility-button" id="import-snippets" type="button" title="Restore from a JSON backup">Import</button><input id="import-file" type="file" accept="application/json,.json" hidden /><span class="keyboard-hint">Press <kbd>Ctrl/⌘ K</kbd> to search</span><button class="primary-button" id="add-snippet" type="button"><span>＋</span> New snippet</button></div>
+          <div class="top-actions"><a class="utility-button" id="account-link" href="login.html">Sign in</a><a class="utility-button upgrade-link" href="upgrade.html">Vault Pro</a><button class="utility-button" id="export-snippets" type="button" title="Download a backup">Export</button><button class="utility-button" id="import-snippets" type="button" title="Restore from a JSON backup">Import</button><input id="import-file" type="file" accept="application/json,.json" hidden /><span class="keyboard-hint">Press <kbd>Ctrl/⌘ K</kbd> to search</span><button class="primary-button" id="add-snippet" type="button"><span>＋</span> New snippet</button></div>
         </header>
         <section class="page-heading">
           <div><p class="eyebrow">YOUR DEVELOPER TOOLKIT</p><h1 id="page-title">All snippets<span class="heading-period">.</span></h1><p class="page-subtitle">A considered home for the code you reach for every day.</p></div>
@@ -47,7 +51,7 @@
         </section>
         <section class="toolbar" aria-label="Snippet filters">
           <label class="filter-search"><span>⌕</span><input id="filter-input" type="search" placeholder="Filter by title, code, language, or tag..." autocomplete="off" /><kbd>/</kbd></label>
-          <div class="toolbar-right"><span id="result-count" class="result-count" aria-live="polite"></span><button class="sort-button" id="sort-button" type="button"><span>↕</span> Recently added</button></div>
+          <div class="toolbar-right"><span id="result-count" class="result-count" aria-live="polite"></span><label class="sort-label"><span class="visually-hidden">Sort snippets</span><select class="sort-button" id="sort-select" aria-label="Sort snippets"><option value="newest">Recently added</option><option value="oldest">Oldest first</option><option value="used">Recently used</option><option value="title">Title A–Z</option></select></label></div>
         </section>
         <section class="snippet-list" id="snippet-list" aria-live="polite"></section>
         <footer class="page-footer"><span>Made for the flow state.</span><span><kbd>Ctrl/⌘ K</kbd> search <span class="footer-dot">·</span> <kbd>/</kbd> filter</span></footer>
@@ -69,8 +73,10 @@
           <label class="form-label">TITLE<input id="snippet-title" required maxlength="90" placeholder="e.g. Fetch with timeout" /></label>
           <div class="form-row">
             <label class="form-label">LANGUAGE<select id="snippet-language"><option>JavaScript</option><option>TypeScript</option><option>Python</option><option>SQL</option><option>Bash</option><option>CSS</option><option>HTML</option><option>JSON</option><option>Go</option><option>Rust</option><option>Other</option></select></label>
-            <label class="form-label">TAGS<input id="snippet-tags" placeholder="api, async, fetch" /></label>
+            <label class="form-label">COLLECTION<input id="snippet-collection" maxlength="60" placeholder="e.g. API patterns" list="collection-options" /><datalist id="collection-options"></datalist></label>
           </div>
+          <label class="form-label">TAGS<input id="snippet-tags" placeholder="api, async, fetch" /></label>
+          <label class="template-check"><input id="snippet-template" type="checkbox" /> Use as a template <span>Replace {placeholders} when copying</span></label>
           <label class="form-label">CODE<textarea id="snippet-code" class="code-input" required spellcheck="false" placeholder="Paste your code here..."></textarea></label>
           <div class="notes-heading"><label class="form-label" for="snippet-notes">NOTES <span class="optional-label">MARKDOWN SUPPORTED</span></label></div>
           <div class="notes-editor"><textarea id="snippet-notes" placeholder="Add context, usage notes, or links..." spellcheck="true"></textarea><div class="markdown-preview" id="markdown-preview"><span class="preview-placeholder">Live preview will appear here.</span></div></div>

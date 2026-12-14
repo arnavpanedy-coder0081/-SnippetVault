@@ -1,214 +1,606 @@
-const STORAGE_KEY = "snippet-vault-items-v1";
-const paletteOverlay = document.querySelector("#palette-overlay");
-const editorOverlay = document.querySelector("#editor-overlay");
-const paletteInput = document.querySelector("#palette-input");
-const paletteResults = document.querySelector("#palette-results");
-const listElement = document.querySelector("#snippet-list");
-const filterInput = document.querySelector("#filter-input");
-const toastElement = document.querySelector("#toast");
-const languageColors = {
-  JavaScript: "#f0cf70", TypeScript: "#71a7f5", Python: "#87c6a5", SQL: "#d59af3",
-  Bash: "#d8a276", CSS: "#bd91ee", HTML: "#ed9877", JSON: "#d6cb7c",
-  Go: "#79d0d7", Rust: "#e6a478", Other: "#b5ef72",
-};
-const starterSnippets = [
-  { id: "fetch-abort", title: "Fetch with timeout", language: "JavaScript", tags: ["api", "async", "fetch"], code: "const controller = new AbortController();\nconst timeout = setTimeout(() => controller.abort(), 5000);\n\ntry {\n  const response = await fetch(url, { signal: controller.signal });\n  clearTimeout(timeout);\n  return await response.json();\n} catch (error) {\n  clearTimeout(timeout);\n  throw error;\n}", notes: "Use `AbortController` to cancel a request that takes too long.\n\n- Adjust the timeout to fit your use case\n- Always clear the timer when the request settles", favorite: true, createdAt: Date.now() - 1000 * 60 * 50 },
-  { id: "git-cleanup", title: "Clean merged branches", language: "Bash", tags: ["git", "cleanup", "cli"], code: "git branch --merged main \\\n  | grep -vE '^\\*|main|develop' \\\n  | xargs -r git branch -d", notes: "Delete local branches that have already been merged into `main`.\n\nRun `git fetch --prune` first to refresh remote tracking branches.", favorite: false, createdAt: Date.now() - 1000 * 60 * 60 * 4 },
-  { id: "python-retry", title: "Retry with exponential backoff", language: "Python", tags: ["retry", "network", "resilience"], code: "import time\n\n\ndef retry(operation, attempts=4, delay=0.5):\n    for attempt in range(attempts):\n        try:\n            return operation()\n        except OSError:\n            if attempt == attempts - 1:\n                raise\n            time.sleep(delay * (2 ** attempt))", notes: "The delay doubles after each failed attempt: 0.5s, 1s, 2s...\n\nUse a bounded number of attempts to avoid retrying forever.", favorite: false, createdAt: Date.now() - 1000 * 60 * 60 * 24 },
-  { id: "sql-upsert", title: "Insert or update a record", language: "SQL", tags: ["database", "upsert", "postgres"], code: "INSERT INTO users (email, display_name)\nVALUES ('dev@example.com', 'Dev')\nON CONFLICT (email)\nDO UPDATE SET display_name = EXCLUDED.display_name\nRETURNING id, email;", notes: "PostgreSQL upsert pattern. `EXCLUDED` refers to the row that was proposed for insertion.", favorite: false, createdAt: Date.now() - 1000 * 60 * 60 * 48 },
-  { id: "ts-groupby", title: "Group items by a key", language: "TypeScript", tags: ["array", "utility", "grouping"], code: "const grouped = items.reduce<Record<string, Item[]>>(\n  (groups, item) => {\n    (groups[item.category] ??= []).push(item);\n    return groups;\n  },\n  {},\n);", notes: "Build a lookup object of arrays, keyed by each item's category.", favorite: true, createdAt: Date.now() - 1000 * 60 * 60 * 72 },
-];
-
-let snippets = loadSnippets();
-let activeFilter = "all";
-let activeQuery = "";
-let paletteSelection = 0;
-let paletteMatches = [];
-let sortNewestFirst = true;
-let toastTimer;
-
-function loadSnippets() {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (!saved) return starterSnippets;
-    const parsed = JSON.parse(saved);
-    if (!Array.isArray(parsed) || !parsed.every((item) => item && typeof item.id === "string" && typeof item.title === "string" && typeof item.code === "string")) {
+// Keep this file as a classic script so the app also works when index.html is
+// opened directly. Browsers block local ES module imports on file:// URLs.
+const STORAGE_KEY = "snippet-vault-items-v2";
+const LEGACY_STORAGE_KEY = "snippet-vault-items-v1";
+const BACKUP_FORMAT = "snippet-vault";
+const BACKUP_VERSION = 2;
+const asText = (value, max) =>
+  typeof value === "string" ? value.slice(0, max) : "";
+function normalizeSnippet(item, index = 0) {
+  if (!item || typeof item !== "object" || Array.isArray(item))
+    throw new Error(`Snippet ${index + 1} must be an object.`);
+  const title = asText(item.title, 90).trim(),
+    code = asText(item.code, 200_000),
+    language = asText(item.language, 40).trim();
+  if (!title || !code.trim() || !language)
+    throw new Error(`Snippet ${index + 1} needs a title, language, and code.`);
+  const tags = Array.isArray(item.tags)
+    ? [
+        ...new Set(
+          item.tags
+            .filter((tag) => typeof tag === "string")
+            .map((tag) => tag.trim().replace(/^#/, "").slice(0, 40))
+            .filter(Boolean),
+        ),
+      ].slice(0, 30)
+    : [];
+  return {
+    id: asText(item.id, 100).trim() || `snippet-${Date.now()}-${index}`,
+    title,
+    code,
+    language,
+    tags,
+    notes: asText(item.notes, 20_000),
+    favorite: item.favorite === true,
+    collection: asText(item.collection, 60).trim(),
+    template: item.template === true,
+    createdAt:
+      Number.isFinite(item.createdAt) && item.createdAt > 0
+        ? item.createdAt
+        : Date.now() + index,
+    updatedAt:
+      Number.isFinite(item.updatedAt) && item.updatedAt > 0
+        ? item.updatedAt
+        : Number.isFinite(item.createdAt)
+          ? item.createdAt
+          : Date.now(),
+    lastUsedAt:
+      Number.isFinite(item.lastUsedAt) && item.lastUsedAt > 0
+        ? item.lastUsedAt
+        : 0,
+  };
+}
+function parseBackup(value) {
+  const data = typeof value === "string" ? JSON.parse(value) : value,
+    incoming = Array.isArray(data) ? data : data?.snippets;
+  if (!Array.isArray(incoming) || incoming.length > 10_000)
+    throw new Error("This file does not contain a supported snippet backup.");
+  if (
+    !Array.isArray(data) &&
+    (data.format !== BACKUP_FORMAT ||
+      ![1, BACKUP_VERSION].includes(data.version))
+  )
+    throw new Error("Unsupported backup format or version.");
+  return incoming.map(normalizeSnippet);
+}
+function exportBackup(snippets) {
+  return JSON.stringify(
+    {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: new Date().toISOString(),
+      snippets,
+    },
+    null,
+    2,
+  );
+}
+function isDuplicate(a, b) {
+  return (
+    a.title.trim().toLocaleLowerCase() === b.title.trim().toLocaleLowerCase() &&
+    a.code === b.code
+  );
+}
+function searchSnippets(snippets, query) {
+  const terms = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+  return terms.length
+    ? snippets.filter((item) => {
+        const haystack = [
+          item.title,
+          item.code,
+          item.language,
+          item.notes,
+          item.collection,
+          ...(item.tags || []),
+        ]
+          .join(" ")
+          .toLocaleLowerCase();
+        return terms.every(
+          (term) =>
+            haystack.includes(term.replace(/^tag:/, "")) &&
+            (!term.startsWith("tag:") ||
+              (item.tags || []).some((tag) =>
+                tag.toLocaleLowerCase().includes(term.slice(4)),
+              )),
+        );
+      })
+    : [...snippets];
+}
+function filterAndSort(
+  snippets,
+  { filter = "all", query = "", sort = "newest" } = {},
+) {
+  const results = searchSnippets(snippets, query).filter((item) =>
+    filter === "favorites"
+      ? item.favorite
+      : filter === "recent"
+        ? item.lastUsedAt > 0
+        : filter.startsWith("collection:")
+          ? item.collection === filter.slice(11)
+          : filter === "all" || item.language === filter,
+  );
+  const selectors = {
+      newest: (item) => item.createdAt,
+      oldest: (item) => -item.createdAt,
+      used: (item) => item.lastUsedAt,
+      title: (item) => item.title.toLocaleLowerCase(),
+    },
+    selector = selectors[sort] || selectors.newest;
+  return results.sort((a, b) =>
+    sort === "title"
+      ? selector(a).localeCompare(selector(b))
+      : selector(b) - selector(a),
+  );
+}
+function loadStored(storage, starter = []) {
+  for (const key of [STORAGE_KEY, LEGACY_STORAGE_KEY]) {
+    const raw = storage.getItem(key);
+    if (!raw) continue;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed))
       throw new Error("Saved snippets have an invalid format.");
-    }
-    return parsed;
-  } catch (error) {
-    console.error("Unable to load saved snippets:", error);
-    return starterSnippets;
+    return parsed.map(normalizeSnippet);
   }
+  return starter.map(normalizeSnippet);
 }
 
-function persistSnippets() {
-  try {
+const $ = (selector) => document.querySelector(selector);
+const backendConfig = window.SNIPPETVAULT_CONFIG || {};
+const supabaseClient = window.supabase?.createClient && backendConfig.url && backendConfig.publishableKey
+  ? window.supabase.createClient(backendConfig.url, backendConfig.publishableKey)
+  : null;
+const paletteOverlay = $("#palette-overlay"),
+  editorOverlay = $("#editor-overlay"),
+  paletteInput = $("#palette-input"),
+  paletteResults = $("#palette-results"),
+  listElement = $("#snippet-list"),
+  filterInput = $("#filter-input"),
+  toastElement = $("#toast");
+const colors = {
+  JavaScript: "#f0cf70",
+  TypeScript: "#71a7f5",
+  Python: "#87c6a5",
+  SQL: "#d59af3",
+  Bash: "#d8a276",
+  CSS: "#bd91ee",
+  HTML: "#ed9877",
+  JSON: "#d6cb7c",
+  Go: "#79d0d7",
+  Rust: "#e6a478",
+  Other: "#b5ef72",
+};
+const starters = [
+  {
+    id: "fetch-abort",
+    title: "Fetch with timeout",
+    language: "JavaScript",
+    tags: ["api", "async", "fetch"],
+    code: "const controller = new AbortController();\nconst timeout = setTimeout(() => controller.abort(), 5000);\n\ntry {\n  const response = await fetch(url, { signal: controller.signal });\n  clearTimeout(timeout);\n  return await response.json();\n} catch (error) {\n  clearTimeout(timeout);\n  throw error;\n}",
+    notes:
+      "Use `AbortController` to cancel a request that takes too long.\n\n- Adjust the timeout to fit your use case\n- Always clear the timer when the request settles",
+    favorite: true,
+    collection: "API patterns",
+    createdAt: Date.now() - 1800000,
+  },
+  {
+    id: "git-cleanup",
+    title: "Clean merged branches",
+    language: "Bash",
+    tags: ["git", "cleanup", "cli"],
+    code: "git branch --merged main \\\n  | grep -vE '^\\*|main|develop' \\\n  | xargs -r git branch -d",
+    notes:
+      "Delete local branches that have already been merged into `main`.\n\nRun `git fetch --prune` first to refresh remote tracking branches.",
+    favorite: false,
+    collection: "CLI",
+    createdAt: Date.now() - 14400000,
+  },
+  {
+    id: "python-retry",
+    title: "Retry with exponential backoff",
+    language: "Python",
+    tags: ["retry", "network", "resilience"],
+    code: "import time\n\n\ndef retry(operation, attempts=4, delay=0.5):\n    for attempt in range(attempts):\n        try:\n            return operation()\n        except OSError:\n            if attempt == attempts - 1:\n                raise\n            time.sleep(delay * (2 ** attempt))",
+    notes: "The delay doubles after each failed attempt: 0.5s, 1s, 2s...",
+    favorite: false,
+    collection: "Patterns",
+    createdAt: Date.now() - 86400000,
+  },
+  {
+    id: "sql-upsert",
+    title: "Insert or update a record",
+    language: "SQL",
+    tags: ["database", "upsert", "postgres"],
+    code: "INSERT INTO users (email, display_name)\nVALUES ('dev@example.com', 'Dev')\nON CONFLICT (email)\nDO UPDATE SET display_name = EXCLUDED.display_name\nRETURNING id, email;",
+    notes:
+      "PostgreSQL upsert pattern. `EXCLUDED` refers to the row proposed for insertion.",
+    favorite: false,
+    collection: "Database",
+    createdAt: Date.now() - 172800000,
+  },
+  {
+    id: "ts-groupby",
+    title: "Group items by a key",
+    language: "TypeScript",
+    tags: ["array", "utility", "grouping"],
+    code: "const grouped = items.reduce<Record<string, Item[]>>(\n  (groups, item) => {\n    (groups[item.category] ??= []).push(item);\n    return groups;\n  },\n  {},\n);",
+    notes: "Build a lookup object of arrays, keyed by each item's category.",
+    favorite: true,
+    collection: "Patterns",
+    createdAt: Date.now() - 259200000,
+  },
+].map(normalizeSnippet);
+
+let snippets = [];
+let activeFilter = "all",
+  activeQuery = "",
+  sortMode = "newest",
+  paletteSelection = 0,
+  paletteMatches = [],
+  toastTimer;
+let currentUser = null;
+let proActive = false;
+let cloudSyncTimer = null;
+let cloudSyncRunning = false;
+let cloudSyncRequested = false;
+let starterOnlySeed = false;
+let hadSavedLibrary = false;
+let checkoutConfirmationRunning = false;
+try {
+  hadSavedLibrary = Boolean(localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY));
+  snippets = loadStored(localStorage, starters);
+  starterOnlySeed = !hadSavedLibrary;
+} catch (error) {
+  snippets = starters;
+  setTimeout(
+    () =>
+      showToast(
+        "Saved data could not be read. Export or clear the damaged browser storage to recover.",
+        true,
+      ),
+    0,
+  );
+  console.error(error);
+}
+try {
+  if (!localStorage.getItem(STORAGE_KEY))
     localStorage.setItem(STORAGE_KEY, JSON.stringify(snippets));
+} catch {
+  /* storage may be unavailable */
+}
+
+function persist(next = snippets, sync = true) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    snippets = next;
+    starterOnlySeed = false;
+    if (sync) scheduleCloudSync();
     return true;
   } catch (error) {
     console.error("Unable to save snippets:", error);
-    showToast("Couldn't save to local storage. Check available browser storage.", true);
+    showToast("Could not save. Browser storage may be full or disabled.", true);
     return false;
   }
 }
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (character) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[character]);
-}
-
-function highlightCode(code) {
-  const escaped = escapeHtml(code);
-  const patterns = [
-    { type: "comment", regex: /(\/\/[^\n]*|#[^\n]*|--[^\n]*)/g },
-    { type: "string", regex: /(&quot;.*?&quot;|&#39;.*?&#39;|`[^`]*`)/g },
-    { type: "number", regex: /\b\d+(?:\.\d+)?\b/g },
-    { type: "keyword", regex: /\b(const|let|var|function|return|async|await|try|catch|throw|new|if|else|for|while|import|from|export|default|class|def|in|is|None|True|False|pass|INSERT|INTO|VALUES|ON|CONFLICT|DO|UPDATE|SET|RETURNING|SELECT|WHERE|AND|OR|CREATE|TABLE)\b/g },
-  ];
-  let tokens = [{ text: escaped, type: "" }];
-  for (const { type, regex } of patterns) {
-    tokens = tokens.flatMap((token) => {
-      if (token.type) return [token];
-      const fragments = [];
-      let lastIndex = 0;
-      for (const match of token.text.matchAll(regex)) {
-        const index = match.index;
-        if (index > lastIndex) fragments.push({ text: token.text.slice(lastIndex, index), type: "" });
-        fragments.push({ text: match[0], type });
-        lastIndex = index + match[0].length;
-      }
-      if (!fragments.length) return [token];
-      if (lastIndex < token.text.length) fragments.push({ text: token.text.slice(lastIndex), type: "" });
-      return fragments;
-    });
+function updateAccountLink() {
+  const link = $("#account-link");
+  if (link) {
+    link.textContent = currentUser ? "Sign out" : "Sign in";
+    link.href = currentUser ? "#sign-out" : "login.html";
+    link.title = currentUser?.email || "Sign in";
   }
-  return tokens.map((token) => token.type ? `<span class="token-${token.type}">${token.text}</span>` : token.text).join("");
+  const status = $("#storage-status");
+  if (status) status.textContent = proActive ? "Vault Pro · cloud sync on" : currentUser ? "Account · saved on this device" : "Stored locally on this device";
 }
-
+function readTombstones() {
+  if (!currentUser) return [];
+  try { return JSON.parse(localStorage.getItem(`snippet-vault-deleted-v1:${currentUser.id}`) || "[]").filter(id => typeof id === "string"); }
+  catch { return []; }
+}
+function writeTombstones(ids) {
+  if (!currentUser) return;
+  try { localStorage.setItem(`snippet-vault-deleted-v1:${currentUser.id}`, JSON.stringify([...new Set(ids)])); }
+  catch { showToast("Could not queue an offline cloud deletion. Connect and retry.", true); }
+}
+function queueCloudDeletion(id) {
+  if (!currentUser || !proActive) return;
+  writeTombstones([...readTombstones(), id]);
+  scheduleCloudSync();
+}
+function scheduleCloudSync() {
+  if (!supabaseClient || !currentUser || !proActive) return;
+  clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(() => { void syncCloud(); }, 650);
+}
+async function syncCloud() {
+  if (!supabaseClient || !currentUser || !proActive) return;
+  if (cloudSyncRunning) { cloudSyncRequested = true; return; }
+  cloudSyncRunning = true;
+  try {
+    do {
+      cloudSyncRequested = false;
+      const userId = currentUser.id;
+      const tombstones = readTombstones();
+      if (tombstones.length) {
+        const { error } = await supabaseClient.from("snippets").delete().eq("user_id", userId).in("id", tombstones);
+        if (error) throw error;
+        writeTombstones(readTombstones().filter(id => !tombstones.includes(id)));
+      }
+      const { data: rows, error: readError } = await supabaseClient.from("snippets").select("id,payload,updated_at").eq("user_id", userId);
+      if (readError) throw readError;
+      const merged = rows?.length && starterOnlySeed ? [] : [...snippets];
+      for (const row of rows || []) {
+        if (readTombstones().includes(row.id)) continue;
+        const remote = normalizeSnippet({ ...row.payload, id: row.id });
+        const sameId = merged.findIndex(item => item.id === row.id);
+        const duplicate = merged.findIndex(item => isDuplicate(item, remote));
+        if (sameId >= 0) {
+          if ((remote.updatedAt || 0) > (merged[sameId].updatedAt || 0)) merged[sameId] = remote;
+        } else if (duplicate < 0) merged.push(remote);
+        else writeTombstones([...readTombstones(), row.id]);
+      }
+      if (JSON.stringify(merged) !== JSON.stringify(snippets)) { persist(merged, false); renderAll(); }
+      starterOnlySeed = false;
+      const payload = merged.map(item => ({ user_id: userId, id: item.id, payload: item, updated_at: new Date(item.updatedAt || Date.now()).toISOString() }));
+      if (payload.length) {
+        const { error } = await supabaseClient.from("snippets").upsert(payload, { onConflict: "user_id,id" });
+        if (error) throw error;
+      }
+    } while (cloudSyncRequested);
+  } catch (error) {
+    console.error("Cloud sync failed:", error);
+    showToast("Cloud sync paused. Your local snippets are safe; retry when connected.", true);
+  } finally { cloudSyncRunning = false; }
+}
+async function applySession(session) {
+  currentUser = session?.user || null;
+  proActive = false;
+  if (currentUser && supabaseClient) {
+    const { data: profile, error } = await supabaseClient.from("profiles").select("pro_active").eq("id", currentUser.id).maybeSingle();
+    if (error) console.error("Could not load account plan:", error);
+    proActive = profile?.pro_active === true;
+    updateAccountLink();
+    if (proActive) { await syncCloud(); showToast("Vault Pro sync is ready."); }
+    else if (new URLSearchParams(location.search).get("billing") === "success" && !checkoutConfirmationRunning) void confirmCheckoutActivation();
+  } else updateAccountLink();
+}
+async function confirmCheckoutActivation() {
+  if (!currentUser || !supabaseClient || checkoutConfirmationRunning) return;
+  checkoutConfirmationRunning = true;
+  showToast("Confirming your Pro subscription…");
+  try {
+    for (let attempt = 0; attempt < 8 && currentUser; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      const { data, error } = await supabaseClient.from("profiles").select("pro_active").eq("id", currentUser.id).maybeSingle();
+      if (error) throw error;
+      if (data?.pro_active) {
+        proActive = true;
+        updateAccountLink();
+        await syncCloud();
+        showToast("Vault Pro is active. Your library is syncing.");
+        history.replaceState({}, "", location.pathname);
+        return;
+      }
+    }
+    showToast("Payment returned successfully. Subscription confirmation is still processing; refresh in a moment.", true);
+  } catch (error) {
+    console.error("Subscription confirmation check failed:", error);
+    showToast("Could not confirm subscription status yet. Your local library is safe.", true);
+  } finally { checkoutConfirmationRunning = false; }
+}
+if (supabaseClient) {
+  supabaseClient.auth.getSession().then(({ data, error }) => {
+    if (error) console.error("Could not restore account session:", error);
+    return applySession(data?.session || null);
+  }).catch(error => console.error("Could not restore account session:", error));
+  supabaseClient.auth.onAuthStateChange((_event, session) => {
+    setTimeout(() => { void applySession(session); }, 0);
+  });
+} else updateAccountLink();
+function esc(value) {
+  return String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+}
+function highlight(code) {
+  const safe = esc(code);
+  return safe.replace(
+    /(\/\/[^\n]*|#[^\n]*|--[^\n]*)|(&quot;.*?&quot;|&#39;.*?&#39;|`[^`]*`)|(\b\d+(?:\.\d+)?\b)|(\b(?:const|let|var|function|return|async|await|try|catch|throw|new|if|else|for|while|import|from|export|default|class|def|in|None|True|False|INSERT|INTO|VALUES|ON|CONFLICT|DO|UPDATE|SET|RETURNING|SELECT|WHERE|AND|OR|CREATE|TABLE)\b)/g,
+    (match, comment, string, number, keyword) =>
+      `<span class="token-${comment ? "comment" : string ? "string" : number ? "number" : "keyword"}">${match}</span>`,
+  );
+}
 function detectLanguage(source) {
   const code = source.trim();
   if (!code) return null;
-  if ((code.startsWith("{") || code.startsWith("[")) && (() => {
-    try { JSON.parse(code); return true; } catch { return false; }
-  })()) return "JSON";
-  if (/\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|CREATE\s+TABLE|DELETE\s+FROM)\b/i.test(code)) return "SQL";
-  if (/<(!doctype|html|head|body|div|section|main|script)\b/i.test(code)) return "HTML";
-  if (/(^|\n)\s*(@media|[.#][\w-]+\s*\{|[a-z-]+\s*:\s*[^;{}]+;)/.test(code)) return "CSS";
-  if (/\b(def\s+\w+\s*\(|import\s+\w+|from\s+\w+\s+import|print\s*\(|elif\s+)/.test(code)) return "Python";
-  if (/^#!.*\b(bash|sh)\b|(^|\n)\s*(git|curl|grep|awk|sed|npm|docker|kubectl)\s+/m.test(code)) return "Bash";
-  if (/\b(fn\s+\w+\s*\(|let\s+mut\s+|use\s+[\w:]+;|println!\s*\()/.test(code)) return "Rust";
-  if (/\b(package\s+main|func\s+\w+\s*\(|fmt\.Print|:=)/.test(code)) return "Go";
-  if (/\b(interface|type)\s+\w+\s*(=|\{)|:\s*(string|number|boolean)\b|as\s+\w+/.test(code)) return "TypeScript";
-  if (/\b(const|let|var|function|async|await|console\.|=>|export)\b/.test(code)) return "JavaScript";
+  if (/^[\[{]/.test(code)) {
+    try {
+      JSON.parse(code);
+      return "JSON";
+    } catch {}
+  }
+  if (
+    /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|CREATE\s+TABLE|DELETE\s+FROM)\b/i.test(
+      code,
+    )
+  )
+    return "SQL";
+  if (/<(!doctype|html|head|body|div|section|main|script)\b/i.test(code))
+    return "HTML";
+  if (/(^|\n)\s*(@media|[.#][\w-]+\s*\{|[a-z-]+\s*:\s*[^;{}]+;)/.test(code))
+    return "CSS";
+  if (
+    /\b(def\s+\w+\s*\(|import\s+\w+|from\s+\w+\s+import|print\s*\(|elif\s+)/.test(
+      code,
+    )
+  )
+    return "Python";
+  if (
+    /^#!.*\b(bash|sh)\b|(^|\n)\s*(git|curl|grep|awk|sed|npm|docker|kubectl)\s+/m.test(
+      code,
+    )
+  )
+    return "Bash";
+  if (/\b(fn\s+\w+\s*\(|let\s+mut\s+|use\s+[\w:]+;|println!\s*\()/.test(code))
+    return "Rust";
+  if (/\b(package\s+main|func\s+\w+\s*\(|fmt\.Print|:=)/.test(code))
+    return "Go";
+  if (
+    /\b(interface|type)\s+\w+\s*(=|\{)|:\s*(string|number|boolean)\b|as\s+\w+/.test(
+      code,
+    )
+  )
+    return "TypeScript";
+  if (/\b(const|let|var|function|async|await|console\.|=>|export)\b/.test(code))
+    return "JavaScript";
   return null;
 }
-
-function renderCode(code) {
-  return code.split("\n").slice(0, 7).map((line, index) =>
-    `<div class="code-line"><span class="line-no">${index + 1}</span><span class="code-content">${highlightCode(line) || " "}</span></div>`,
-  ).join("");
-}
-
 function relativeDate(timestamp) {
-  const hours = Math.max(0, Math.floor((Date.now() - timestamp) / 3600000));
-  if (hours < 1) return "just now";
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
+  if (!timestamp) return "not used yet";
+  const h = Math.max(0, Math.floor((Date.now() - timestamp) / 3600000));
+  return h < 1
+    ? "just now"
+    : h < 24
+      ? `${h}h ago`
+      : `${Math.floor(h / 24)}d ago`;
 }
-
-function matchesFilter(snippet) {
-  if (activeFilter === "favorites" && !snippet.favorite) return false;
-  if (activeFilter !== "all" && activeFilter !== "favorites" && snippet.language !== activeFilter) return false;
-  if (!activeQuery.trim()) return true;
-  const query = activeQuery.toLowerCase();
-  return [snippet.title, snippet.language, snippet.code, snippet.notes, ...(snippet.tags || [])].join(" ").toLowerCase().includes(query);
+function showToast(message, error = false) {
+  toastElement.textContent = message;
+  toastElement.classList.toggle("error", error);
+  toastElement.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastElement.classList.remove("show"), 3000);
 }
-
-function visibleSnippets() {
-  return snippets.filter(matchesFilter).sort((left, right) =>
-    sortNewestFirst ? right.createdAt - left.createdAt : left.createdAt - right.createdAt,
-  );
+function visible() {
+  return filterAndSort(snippets, {
+    filter: activeFilter,
+    query: activeQuery,
+    sort: sortMode,
+  });
 }
 
 function renderLanguages() {
-  const counts = snippets.reduce((result, snippet) => {
-    result[snippet.language] = (result[snippet.language] || 0) + 1;
-    return result;
-  }, {});
-  document.querySelector("#language-filters").innerHTML = Object.keys(counts).sort((a, b) => a.localeCompare(b)).map((language) =>
-    `<button class="language-item ${activeFilter === language ? "selected" : ""}" data-filter="${escapeHtml(language)}"><span class="language-dot" style="--dot-color:${languageColors[language] || "#aaa"}"></span>${escapeHtml(language)}<span class="language-count">${counts[language]}</span></button>`,
-  ).join("");
+  const counts = {};
+  snippets.forEach((s) => (counts[s.language] = (counts[s.language] || 0) + 1));
+  $("#language-filters").innerHTML = Object.keys(counts)
+    .sort()
+    .map(
+      (language) =>
+        `<button class="language-item ${activeFilter === language ? "selected" : ""}" data-filter="${esc(language)}" type="button"><span class="language-dot" style="--dot-color:${colors[language] || "#aaa"}"></span>${esc(language)}<span class="language-count">${counts[language]}</span></button>`,
+    )
+    .join("");
+  const groups = [
+    ...new Set(snippets.map((s) => s.collection).filter(Boolean)),
+  ].sort();
+  $("#collection-filters").innerHTML =
+    groups
+      .map(
+        (name) =>
+          `<button class="language-item ${activeFilter === `collection:${name}` ? "selected" : ""}" data-filter="collection:${esc(name)}" type="button"><span class="nav-icon">▱</span>${esc(name)}<span class="language-count">${snippets.filter((s) => s.collection === name).length}</span></button>`,
+      )
+      .join("") ||
+    `<span class="sidebar-hint">Add a collection while editing a snippet.</span>`;
+  $("#collection-options").innerHTML = groups
+    .map((name) => `<option value="${esc(name)}"></option>`)
+    .join("");
 }
-
 function renderList() {
-  const shown = visibleSnippets();
-  document.querySelector("#all-count").textContent = snippets.length;
-  document.querySelector("#heading-count").textContent = snippets.length;
-  document.querySelector("#result-count").textContent = `${shown.length} ${shown.length === 1 ? "result" : "results"}`;
-  const label = activeFilter === "all" ? "All snippets" : activeFilter === "favorites" ? "Favorites" : activeFilter;
-  document.querySelector("#current-filter").textContent = label;
-  document.querySelector("#page-title").innerHTML = `${escapeHtml(label)}<span class="heading-period">.</span>`;
+  const shown = visible();
+  $("#all-count").textContent = snippets.length;
+  $("#heading-count").textContent = snippets.length;
+  $("#result-count").textContent =
+    `${shown.length} ${shown.length === 1 ? "result" : "results"}`;
+  const label =
+    activeFilter === "all"
+      ? "All snippets"
+      : activeFilter === "favorites"
+        ? "Favorites"
+        : activeFilter === "recent"
+          ? "Recently used"
+          : activeFilter.startsWith("collection:")
+            ? activeFilter.slice(11)
+            : activeFilter;
+  $("#current-filter").textContent = label;
+  $("#page-title").innerHTML =
+    `${esc(label)}<span class="heading-period">.</span>`;
   if (!shown.length) {
-    const hasSnippets = snippets.length > 0;
-    listElement.innerHTML = `<div class="empty-state"><div class="empty-icon">${hasSnippets ? "⌕" : "+"}</div><h2>${hasSnippets ? "No snippets found" : "Your library is waiting"}</h2><p>${hasSnippets ? "Try another search or choose a different filter." : "Save that one-liner you'll definitely need again. Your snippets stay right here on this device."}</p>${hasSnippets ? "" : '<button class="primary-button" data-empty-add type="button"><span>＋</span> Add your first snippet</button>'}</div>`;
+    const any = snippets.length > 0;
+    listElement.innerHTML = `<div class="empty-state"><div class="empty-icon">${any ? "⌕" : "+"}</div><h2>${any ? "No snippets found" : "Your library is waiting"}</h2><p>${any ? "Try another search or choose a different filter." : "Save a useful command or code pattern. Your library stays on this device."}</p>${any ? "" : '<button class="primary-button" data-empty-add type="button">＋ Add your first snippet</button>'}</div>`;
     return;
   }
-  listElement.innerHTML = shown.map((snippet) => `<article class="snippet-card" data-open-id="${escapeHtml(snippet.id)}" tabindex="0" aria-label="Open ${escapeHtml(snippet.title)}">
-    <div class="snippet-info">
-      <div class="snippet-topline"><span class="language-pill" style="--pill-color:${languageColors[snippet.language] || "#b5ef72"}">${escapeHtml(snippet.language)}</span><button class="copy-button" data-copy-id="${escapeHtml(snippet.id)}" aria-label="Copy ${escapeHtml(snippet.title)}" type="button">Copy code</button><button class="favorite-button ${snippet.favorite ? "is-favorite" : ""}" data-favorite-id="${escapeHtml(snippet.id)}" aria-label="${snippet.favorite ? "Remove from" : "Add to"} favorites" type="button">${snippet.favorite ? "★" : "☆"}</button></div>
-      <h2 class="snippet-title">${escapeHtml(snippet.title)}</h2><p class="snippet-description">${escapeHtml((snippet.notes || "").split("\n")[0] || "No notes added yet.")}</p>
-      <div class="snippet-meta">${(snippet.tags || []).map((tag) => `<span class="tag">#${escapeHtml(tag)}</span>`).join("")}<span class="updated-at">${relativeDate(snippet.createdAt)}</span></div>
-    </div><div class="code-preview" aria-hidden="true">${renderCode(snippet.code)}</div>
-  </article>`).join("");
+  listElement.innerHTML = shown
+    .map(
+      (
+        s,
+      ) => `<article class="snippet-card" data-open-id="${esc(s.id)}" tabindex="0" aria-label="Open ${esc(s.title)}">
+    <div class="snippet-info"><div class="snippet-topline"><span class="language-pill" style="--pill-color:${colors[s.language] || "#b5ef72"}">${esc(s.language)}</span>${s.template ? '<span class="template-badge">Template</span>' : ""}<button class="copy-button" data-copy-id="${esc(s.id)}" aria-label="Copy ${esc(s.title)}" type="button">Copy code</button><button class="favorite-button ${s.favorite ? "is-favorite" : ""}" data-favorite-id="${esc(s.id)}" aria-label="${s.favorite ? "Remove from" : "Add to"} favorites" type="button">${s.favorite ? "★" : "☆"}</button></div>
+    <h2 class="snippet-title">${esc(s.title)}</h2><p class="snippet-description">${esc((s.notes || "").split("\n")[0] || "No notes added yet.")}</p><div class="snippet-meta">${s.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join("")}${s.collection ? `<span class="collection-chip">${esc(s.collection)}</span>` : ""}<span class="updated-at">${s.lastUsedAt ? `Used ${relativeDate(s.lastUsedAt)}` : relativeDate(s.createdAt)}</span></div></div>
+    <div class="code-preview" aria-label="Code preview">${s.code
+      .split("\n")
+      .slice(0, 7)
+      .map(
+        (line, i) =>
+          `<div class="code-line"><span class="line-no">${i + 1}</span><span class="code-content">${highlight(line) || " "}</span></div>`,
+      )
+      .join("")}</div></article>`,
+    )
+    .join("");
 }
-
 function renderAll() {
   renderLanguages();
   renderList();
 }
-
 function renderMarkdown(markdown) {
-  if (!markdown.trim()) return '<span class="preview-placeholder">Live preview will appear here.</span>';
-  const safe = escapeHtml(markdown);
-  return safe.split("\n").map((line) => {
-    if (/^### /.test(line)) return `<h3>${line.slice(4)}</h3>`;
-    if (/^## /.test(line)) return `<h2>${line.slice(3)}</h2>`;
-    if (/^# /.test(line)) return `<h1>${line.slice(2)}</h1>`;
-    if (/^\s*[-*] /.test(line)) return `<ul><li>${line.replace(/^\s*[-*] /, "").replace(/`([^`]+)`/g, "<code>$1</code>")}</li></ul>`;
-    const inline = line.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/\*([^*]+)\*/g, "<em>$1</em>").replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
-    return inline ? `<p>${inline}</p>` : "<br>";
-  }).join("");
-}
-
-function showToast(message, isError = false) {
-  toastElement.textContent = message;
-  toastElement.classList.toggle("error", isError);
-  toastElement.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastElement.classList.remove("show"), 2600);
+  if (!markdown.trim())
+    return '<span class="preview-placeholder">Live preview will appear here.</span>';
+  return markdown
+    .split("\n")
+    .map((line) => {
+      const safe = esc(line);
+      if (/^### /.test(safe)) return `<h3>${safe.slice(4)}</h3>`;
+      if (/^## /.test(safe)) return `<h2>${safe.slice(3)}</h2>`;
+      if (/^# /.test(safe)) return `<h1>${safe.slice(2)}</h1>`;
+      if (/^\s*[-*] /.test(safe))
+        return `<ul><li>${safe.replace(/^\s*[-*] /, "")}</li></ul>`;
+      return (
+        safe
+          .replace(/`([^`]+)`/g, "<code>$1</code>")
+          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+          .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+          .replace(
+            /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+            '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+          ) || "<br>"
+      );
+    })
+    .map((row) => (row.startsWith("<ul>") ? row : `<p>${row}</p>`))
+    .join("");
 }
 
 function openEditor(snippet = null) {
-  document.querySelector("#snippet-form").reset();
-  document.querySelector("#snippet-id").value = snippet?.id || "";
-  document.querySelector("#snippet-title").value = snippet?.title || "";
-  document.querySelector("#snippet-language").value = snippet?.language || "JavaScript";
-  document.querySelector("#snippet-tags").value = snippet?.tags?.join(", ") || "";
-  document.querySelector("#snippet-code").value = snippet?.code || "";
-  document.querySelector("#snippet-notes").value = snippet?.notes || "";
-  document.querySelector("#editor-title").textContent = snippet ? "Edit snippet" : "New snippet";
-  document.querySelector("#delete-snippet").classList.toggle("hidden", !snippet);
-  document.querySelector("#markdown-preview").innerHTML = renderMarkdown(snippet?.notes || "");
+  $("#snippet-form").reset();
+  $("#snippet-id").value = snippet?.id || "";
+  $("#snippet-title").value = snippet?.title || "";
+  $("#snippet-language").value = snippet?.language || "JavaScript";
+  $("#snippet-tags").value = snippet?.tags.join(", ") || "";
+  $("#snippet-collection").value = snippet?.collection || "";
+  $("#snippet-template").checked = snippet?.template || false;
+  $("#snippet-code").value = snippet?.code || "";
+  $("#snippet-notes").value = snippet?.notes || "";
+  $("#editor-title").textContent = snippet ? "Edit snippet" : "New snippet";
+  $("#delete-snippet").classList.toggle("hidden", !snippet);
+  $("#markdown-preview").innerHTML = renderMarkdown(snippet?.notes || "");
   editorOverlay.classList.remove("hidden");
-  document.querySelector("#snippet-title").focus();
+  $("#snippet-title").focus();
 }
-
 function closeEditor() {
   editorOverlay.classList.add("hidden");
+  $("#add-snippet").focus();
 }
-
 function openPalette() {
   closeEditor();
   paletteOverlay.classList.remove("hidden");
@@ -217,189 +609,275 @@ function openPalette() {
   renderPalette();
   paletteInput.focus();
 }
-
 function closePalette() {
   paletteOverlay.classList.add("hidden");
+  $("#open-search").focus();
 }
-
 function renderPalette() {
-  const query = paletteInput.value.trim().toLowerCase();
-  paletteMatches = snippets.filter((snippet) =>
-    !query || [snippet.title, snippet.language, snippet.code, snippet.notes, ...(snippet.tags || [])].join(" ").toLowerCase().includes(query),
-  ).slice(0, 12);
-  document.querySelector("#palette-count").textContent = paletteMatches.length ? `· ${paletteMatches.length} results` : "";
-  if (!paletteMatches.length) {
-    paletteResults.innerHTML = `<div class="palette-empty">${snippets.length ? "No matching snippets. Try a different search." : "No snippets yet. Add one to get started."}</div>`;
-    return;
-  }
-  paletteResults.innerHTML = paletteMatches.map((snippet, index) => `<button class="palette-result ${index === paletteSelection ? "selected" : ""}" data-palette-index="${index}" type="button">
-    <span class="result-icon">{ }</span><span class="result-copy"><span class="result-title">${escapeHtml(snippet.title)}</span><span class="result-detail">${escapeHtml(snippet.language)} · ${(snippet.tags || []).map((tag) => `#${escapeHtml(tag)}`).join("  ")}</span></span><span class="result-arrow">↵</span>
-  </button>`).join("");
+  const query = paletteInput.value.trim();
+  paletteMatches = filterAndSort(snippets, { query, sort: "used" }).slice(
+    0,
+    12,
+  );
+  $("#palette-count").textContent = paletteMatches.length
+    ? `· ${paletteMatches.length} results`
+    : "";
+  paletteResults.innerHTML = paletteMatches.length
+    ? paletteMatches
+        .map(
+          (s, i) =>
+            `<button class="palette-result ${i === paletteSelection ? "selected" : ""}" data-palette-index="${i}" type="button"><span class="result-icon">{ }</span><span class="result-copy"><span class="result-title">${esc(s.title)}</span><span class="result-detail">${esc(s.language)} · ${s.tags.map((t) => `#${esc(t)}`).join("  ")}</span></span><span class="result-arrow">↵</span></button>`,
+        )
+        .join("")
+    : `<div class="palette-empty">${snippets.length ? "No matching snippets. Try a different search." : "No snippets yet. Add one to get started."}</div>`;
 }
-
+function copyText(text) {
+  if (navigator.clipboard?.writeText)
+    return navigator.clipboard.writeText(text);
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand?.("copy") === true;
+  textarea.remove();
+  return copied
+    ? Promise.resolve()
+    : Promise.reject(new Error("Clipboard access unavailable"));
+}
 async function copySnippet(snippet) {
+  let code = snippet.code;
+  if (snippet.template) {
+    const names = [
+      ...new Set([...code.matchAll(/\{([a-zA-Z][\w]*)\}/g)].map((m) => m[1])),
+    ];
+    for (const name of names) {
+      const value = window.prompt(`Value for {${name}}`, name);
+      if (value === null) return;
+      code = code.replaceAll(`{${name}}`, value);
+    }
+  }
   try {
-    await navigator.clipboard.writeText(snippet.code);
-    showToast(`Copied "${snippet.title}" to clipboard`);
+    await copyText(code);
+    const next = snippets.map((s) =>
+      s.id === snippet.id ? { ...s, lastUsedAt: Date.now() } : s,
+    );
+    persist(next);
+    renderAll();
+    showToast(`Copied “${snippet.title}”`);
   } catch (error) {
-    console.error("Unable to copy snippet:", error);
-    showToast("Clipboard access was denied. Check browser permissions.", true);
+    console.error(error);
+    showToast(
+      "Clipboard access was denied. Use a secure browser context.",
+      true,
+    );
   }
 }
+function setFilter(filter) {
+  activeFilter = filter;
+  activeQuery = "";
+  filterInput.value = "";
+  document
+    .querySelectorAll("[data-filter]")
+    .forEach((b) => b.classList.toggle("active", b.dataset.filter === filter));
+  renderAll();
+}
 
-document.querySelector("#open-search").addEventListener("click", openPalette);
-document.querySelector("#add-snippet").addEventListener("click", () => openEditor());
-document.querySelector("#export-snippets").addEventListener("click", () => {
-  const payload = JSON.stringify({ format: "snippet-vault", version: 1, exportedAt: new Date().toISOString(), snippets }, null, 2);
-  const url = URL.createObjectURL(new Blob([payload], { type: "application/json" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `snippet-vault-${new Date().toISOString().slice(0, 10)}.json`;
-  link.click();
-  URL.revokeObjectURL(url);
-  showToast(`Exported ${snippets.length} ${snippets.length === 1 ? "snippet" : "snippets"}`);
+$("#open-search").addEventListener("click", openPalette);
+$("#add-snippet").addEventListener("click", () => openEditor());
+$("#account-link").addEventListener("click", async event => {
+  if (!currentUser || !supabaseClient) return;
+  event.preventDefault();
+  const { error } = await supabaseClient.auth.signOut();
+  if (error) showToast(error.message || "Could not sign out.", true);
+  else showToast("Signed out. Your local snippets are still here.");
 });
-document.querySelector("#import-snippets").addEventListener("click", () => document.querySelector("#import-file").click());
-document.querySelector("#import-file").addEventListener("change", async (event) => {
+$("#theme-toggle").addEventListener("click", () => {
+  const light = document.documentElement.dataset.theme !== "light";
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+  $("#theme-toggle span").textContent = light ? "Dark theme" : "Light theme";
+  $("#theme-toggle").setAttribute(
+    "aria-label",
+    `Switch to ${light ? "dark" : "light"} theme`,
+  );
+  try {
+    localStorage.setItem("snippet-vault-theme", light ? "light" : "dark");
+  } catch {
+    /* theme remains active until reload */
+  }
+});
+let savedTheme = "dark";
+try {
+  savedTheme = localStorage.getItem("snippet-vault-theme") || "dark";
+} catch {
+  /* storage may be blocked for local files */
+}
+document.documentElement.dataset.theme = savedTheme;
+$("#theme-toggle span").textContent =
+  savedTheme === "light" ? "Dark theme" : "Light theme";
+$("#export-snippets").addEventListener("click", () => {
+  const blob = new Blob([exportBackup(snippets)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `snippet-vault-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`Exported ${snippets.length} snippets`);
+});
+$("#import-snippets").addEventListener("click", () =>
+  $("#import-file").click(),
+);
+$("#import-file").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   event.target.value = "";
   if (!file) return;
   try {
-    const parsed = JSON.parse(await file.text());
-    const incoming = Array.isArray(parsed) ? parsed : parsed?.snippets;
-    if (!Array.isArray(incoming) || !incoming.every((item) => item && typeof item.title === "string" && item.title.trim() && typeof item.code === "string" && item.code.trim() && typeof item.language === "string")) {
-      throw new Error("This file does not contain a valid snippet backup.");
+    if (file.size > 20_000_000)
+      throw new Error("Backup exceeds the 20 MB import limit.");
+    const incoming = parseBackup(await file.text());
+    const accepted = [];
+    for (const item of incoming) {
+      if (
+        snippets.some((s) => isDuplicate(s, item)) ||
+        accepted.some((s) => isDuplicate(s, item))
+      )
+        continue;
+      const id =
+        snippets.some((s) => s.id === item.id) ||
+        accepted.some((s) => s.id === item.id)
+          ? crypto.randomUUID()
+          : item.id;
+      accepted.push({ ...item, id });
     }
-    const stamp = Date.now();
-    const imported = incoming.map((item, index) => ({
-      id: crypto.randomUUID(), title: item.title.trim().slice(0, 90), language: item.language,
-      tags: Array.isArray(item.tags) ? [...new Set(item.tags.filter((tag) => typeof tag === "string").map((tag) => tag.trim()).filter(Boolean))] : [],
-      code: item.code, notes: typeof item.notes === "string" ? item.notes : "", favorite: Boolean(item.favorite),
-      createdAt: Number.isFinite(item.createdAt) ? item.createdAt : stamp + index,
-    }));
-    const existing = new Set(snippets.map((item) => `${item.title.toLowerCase()}\u0000${item.code}`));
-    const unique = imported.filter((item) => !existing.has(`${item.title.toLowerCase()}\u0000${item.code}`));
-    if (!unique.length) {
-      showToast("These snippets are already in your library.");
+    if (!accepted.length) {
+      showToast("All imported snippets already exist.");
       return;
     }
-    const previous = snippets;
-    snippets = [...unique, ...snippets];
-    if (persistSnippets()) {
-      activeFilter = "all";
-      activeQuery = "";
-      filterInput.value = "";
-      document.querySelectorAll(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.filter === "all"));
-      renderAll();
-      showToast(`Imported ${unique.length} ${unique.length === 1 ? "snippet" : "snippets"}${imported.length > unique.length ? ` · skipped ${imported.length - unique.length} duplicates` : ""}`);
-    } else snippets = previous;
+    if (persist([...accepted, ...snippets])) {
+      setFilter("all");
+      showToast(
+        `Imported ${accepted.length}; skipped ${incoming.length - accepted.length} duplicates`,
+      );
+    }
   } catch (error) {
-    showToast(error instanceof SyntaxError ? "That file isn't valid JSON." : error.message || "Unable to import this file.", true);
+    console.error("Import failed:", error);
+    showToast(
+      error instanceof SyntaxError
+        ? "That file is not valid JSON."
+        : error.message || "Unable to import this file.",
+      true,
+    );
   }
 });
-document.querySelector("#sort-button").addEventListener("click", (event) => {
-  sortNewestFirst = !sortNewestFirst;
-  event.currentTarget.innerHTML = `<span>↕</span> ${sortNewestFirst ? "Recently added" : "Oldest first"}`;
+$("#sort-select").addEventListener("change", (event) => {
+  sortMode = event.target.value;
   renderList();
 });
 filterInput.addEventListener("input", () => {
   activeQuery = filterInput.value;
   renderList();
 });
-document.querySelector("#language-filters").addEventListener("click", (event) => {
-  const button = event.target.closest("[data-filter]");
-  if (!button) return;
-  activeFilter = button.dataset.filter;
-  activeQuery = "";
-  filterInput.value = "";
-  document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("active"));
-  renderAll();
-});
-document.querySelector(".side-section").addEventListener("click", (event) => {
-  const button = event.target.closest("[data-filter]");
-  if (!button) return;
-  activeFilter = button.dataset.filter;
-  activeQuery = "";
-  filterInput.value = "";
-  document.querySelectorAll(".nav-item").forEach((item) => item.classList.toggle("active", item === button));
-  renderAll();
-});
+document.querySelectorAll(".side-section").forEach((section) =>
+  section.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-filter]");
+    if (button) setFilter(button.dataset.filter);
+  }),
+);
 listElement.addEventListener("click", async (event) => {
-  if (event.target.closest("[data-empty-add]")) {
-    openEditor();
+  if (event.target.closest("[data-empty-add]")) return openEditor();
+  const copy = event.target.closest("[data-copy-id]");
+  if (copy) {
+    const s = snippets.find((x) => x.id === copy.dataset.copyId);
+    if (s) await copySnippet(s);
     return;
   }
-  const copyButton = event.target.closest("[data-copy-id]");
-  if (copyButton) {
-    const snippet = snippets.find((item) => item.id === copyButton.dataset.copyId);
-    if (snippet) await copySnippet(snippet);
-    return;
-  }
-  const favoriteButton = event.target.closest("[data-favorite-id]");
-  if (favoriteButton) {
-    const snippet = snippets.find((item) => item.id === favoriteButton.dataset.favoriteId);
-    if (snippet) {
-      snippet.favorite = !snippet.favorite;
-      if (persistSnippets()) renderAll();
-    }
+  const favorite = event.target.closest("[data-favorite-id]");
+  if (favorite) {
+    const next = snippets.map((s) =>
+      s.id === favorite.dataset.favoriteId
+        ? { ...s, favorite: !s.favorite }
+        : s,
+    );
+    if (persist(next)) renderAll();
     return;
   }
   const card = event.target.closest("[data-open-id]");
-  if (!card) return;
-  const snippet = snippets.find((item) => item.id === card.dataset.openId);
-  if (snippet) openEditor(snippet);
+  if (card) {
+    const s = snippets.find((x) => x.id === card.dataset.openId);
+    if (s) openEditor(s);
+  }
 });
 listElement.addEventListener("keydown", (event) => {
-  if ((event.key === "Enter" || event.key === " ") && event.target.matches("[data-open-id]")) {
+  if (
+    ["Enter", " "].includes(event.key) &&
+    event.target.matches("[data-open-id]")
+  ) {
     event.preventDefault();
-    const snippet = snippets.find((item) => item.id === event.target.dataset.openId);
-    if (snippet) openEditor(snippet);
+    const s = snippets.find((x) => x.id === event.target.dataset.openId);
+    if (s) openEditor(s);
   }
 });
-document.querySelectorAll("[data-close-editor]").forEach((button) => button.addEventListener("click", closeEditor));
-document.querySelector("#snippet-notes").addEventListener("input", (event) => {
-  document.querySelector("#markdown-preview").innerHTML = renderMarkdown(event.target.value);
+document
+  .querySelectorAll("[data-close-editor]")
+  .forEach((button) => button.addEventListener("click", closeEditor));
+$("#snippet-notes").addEventListener("input", (event) => {
+  $("#markdown-preview").innerHTML = renderMarkdown(event.target.value);
 });
-document.querySelector("#snippet-code").addEventListener("input", (event) => {
-  const detected = detectLanguage(event.target.value);
-  if (detected) document.querySelector("#snippet-language").value = detected;
+$("#snippet-code").addEventListener("input", (event) => {
+  const language = detectLanguage(event.target.value);
+  if (language) $("#snippet-language").value = language;
 });
-document.querySelector("#snippet-form").addEventListener("submit", (event) => {
+$("#snippet-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const id = document.querySelector("#snippet-id").value;
-  const previous = snippets.find((item) => item.id === id);
-  const snippet = {
-    id: id || crypto.randomUUID(),
-    title: document.querySelector("#snippet-title").value.trim(),
-    language: document.querySelector("#snippet-language").value,
-    tags: document.querySelector("#snippet-tags").value.split(",").map((tag) => tag.trim().replace(/^#/, "")).filter(Boolean),
-    code: document.querySelector("#snippet-code").value,
-    notes: document.querySelector("#snippet-notes").value,
-    favorite: previous?.favorite || false,
-    createdAt: previous?.createdAt || Date.now(),
-  };
-  if (!snippet.title || !snippet.code.trim()) {
-    showToast("Add a title and code before saving.", true);
+  const id = $("#snippet-id").value,
+    previous = snippets.find((s) => s.id === id);
+  let snippet;
+  try {
+    snippet = normalizeSnippet({
+      id: id || crypto.randomUUID(),
+      title: $("#snippet-title").value.trim(),
+      language: $("#snippet-language").value,
+      tags: $("#snippet-tags").value.split(","),
+      collection: $("#snippet-collection").value,
+      template: $("#snippet-template").checked,
+      code: $("#snippet-code").value,
+      notes: $("#snippet-notes").value,
+      favorite: previous?.favorite,
+      createdAt: previous?.createdAt || Date.now(),
+      updatedAt: Date.now(),
+      lastUsedAt: previous?.lastUsedAt || 0,
+    });
+  } catch (error) {
+    showToast(error.message, true);
     return;
   }
-  if (previous) snippets = snippets.map((item) => item.id === id ? snippet : item);
-  else snippets.unshift(snippet);
-  if (persistSnippets()) {
+  const duplicate = snippets.find(
+    (s) => s.id !== id && isDuplicate(s, snippet),
+  );
+  if (
+    duplicate &&
+    !window.confirm(`This matches “${duplicate.title}”. Save another copy?`)
+  )
+    return;
+  const next = previous
+    ? snippets.map((s) => (s.id === id ? snippet : s))
+    : [snippet, ...snippets];
+  if (persist(next)) {
     closeEditor();
-    activeFilter = "all";
-    document.querySelectorAll(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.filter === "all"));
-    activeQuery = "";
-    filterInput.value = "";
-    renderAll();
-    showToast(previous ? "Snippet updated" : "Snippet saved to your library");
+    setFilter("all");
+    showToast(previous ? "Snippet updated" : "Snippet saved");
   }
 });
-document.querySelector("#delete-snippet").addEventListener("click", () => {
-  const id = document.querySelector("#snippet-id").value;
-  const snippet = snippets.find((item) => item.id === id);
-  if (!snippet || !window.confirm(`Delete "${snippet.title}"? This cannot be undone.`)) return;
-  snippets = snippets.filter((item) => item.id !== id);
-  if (persistSnippets()) {
+$("#delete-snippet").addEventListener("click", () => {
+  const id = $("#snippet-id").value,
+    s = snippets.find((x) => x.id === id);
+  if (!s || !window.confirm(`Delete “${s.title}”? This cannot be undone.`))
+    return;
+  if (persist(snippets.filter((x) => x.id !== id))) {
+    queueCloudDeletion(id);
     closeEditor();
     renderAll();
     showToast("Snippet deleted");
@@ -409,45 +887,51 @@ paletteInput.addEventListener("input", () => {
   paletteSelection = 0;
   renderPalette();
 });
+function openPaletteSnippet(index) {
+  const snippet = paletteMatches[index];
+  if (!snippet) return;
+  closePalette();
+  openEditor(snippet);
+}
 paletteResults.addEventListener("click", (event) => {
   const result = event.target.closest("[data-palette-index]");
-  if (!result) return;
-  const snippet = paletteMatches[Number(result.dataset.paletteIndex)];
-  if (snippet) {
-    closePalette();
-    openEditor(snippet);
-  }
+  if (result) openPaletteSnippet(Number(result.dataset.paletteIndex));
 });
 paletteInput.addEventListener("keydown", (event) => {
-  if (event.key === "ArrowDown" && paletteMatches.length) {
+  if (!paletteMatches.length) return;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
-    paletteSelection = (paletteSelection + 1) % paletteMatches.length;
+    paletteSelection =
+      (paletteSelection +
+        (event.key === "ArrowDown" ? 1 : -1) +
+        paletteMatches.length) %
+      paletteMatches.length;
     renderPalette();
-  } else if (event.key === "ArrowUp" && paletteMatches.length) {
+  } else if (event.key === "Enter") {
     event.preventDefault();
-    paletteSelection = (paletteSelection - 1 + paletteMatches.length) % paletteMatches.length;
-    renderPalette();
-  } else if (event.key === "Enter" && paletteMatches[paletteSelection]) {
-    event.preventDefault();
-    const snippet = paletteMatches[paletteSelection];
-    closePalette();
-    openEditor(snippet);
+    openPaletteSnippet(paletteSelection);
   }
 });
 document.addEventListener("keydown", (event) => {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
-    if (paletteOverlay.classList.contains("hidden")) openPalette();
-    else closePalette();
+    paletteOverlay.classList.contains("hidden")
+      ? openPalette()
+      : closePalette();
     return;
   }
   if (event.key === "Escape") {
-    closePalette();
-    closeEditor();
+    if (!paletteOverlay.classList.contains("hidden")) closePalette();
+    else if (!editorOverlay.classList.contains("hidden")) closeEditor();
   }
-  if (event.key === "/" && paletteOverlay.classList.contains("hidden") &&
-      !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName) &&
-      !event.metaKey && !event.ctrlKey && !event.altKey) {
+  if (
+    event.key === "/" &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) &&
+    paletteOverlay.classList.contains("hidden")
+  ) {
     event.preventDefault();
     filterInput.focus();
   }
@@ -458,4 +942,23 @@ paletteOverlay.addEventListener("click", (event) => {
 editorOverlay.addEventListener("click", (event) => {
   if (event.target === editorOverlay) closeEditor();
 });
+for (const overlay of [paletteOverlay, editorOverlay])
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const items = [
+      ...overlay.querySelectorAll(
+        "button:not([hidden]), input:not([hidden]), textarea:not([hidden]), select:not([hidden])",
+      ),
+    ].filter((e) => e.offsetParent);
+    if (!items.length) return;
+    const first = items[0],
+      last = items.at(-1);
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
 renderAll();
